@@ -7,19 +7,28 @@ from typing import Callable
 
 from .constraints import describe_changes
 from .llm import MODEL, line_text
-from .tools import TOOL_SPECS, ExperimentSession, to_json
+from .tools import SET_CONDITIONS_SPEC, TOOL_SPECS, ExperimentSession, to_json
+
+MAX_STALLED = 3  # 새 실험 없이 이만큼 연속으로 실험을 요청하면(중복·오류) 끝낸다
 
 SYSTEM = """너는 스마트팩토리 What-if 에이전트다. 추측하지 말고 가상 라인(시뮬레이터)에서 실험해 검증된 안만 보고한다.
 
 절차:
 1. get_bottleneck(0)으로 현재 병목과 가동률, 블로킹/기아를 본다.
-2. 개선 가설을 세우고 run_simulation으로 실험한다. 한 번에 한 가지 생각을 시험한다.
-   - 인원 이동: 여유 공정 delta -1, 병목 공정 delta +1 (총 인원 유지)
-   - 버퍼 조정: 병목 앞/뒤 버퍼 증감 (병목 앞 버퍼는 병목 공정의 buffer, 병목 뒤 버퍼는 다음 공정의 buffer)
-3. 결과를 보고 채택/폐기를 판단해 다음 가설을 정한다. 병목이 옮겨가면 새 병목을 다시 본다.
-4. changes는 항상 '현재 상태(run 0)' 대비 전체 변경을 적는다. 좋은 안에 추가 변경을 얹을 땐 이전 변경을 포함해서 적는다.
+2. 개선 가설을 세우고 실험한다. 한 번에 한 가지 생각을 시험한다.
+   - 인원 이동을 먼저 시험한다: move_worker로 가동률이 낮고 작업자가 2명 이상인 공정에서 병목 공정으로 1명을 옮긴다. 효과가 없으면 보내는 공정을 바꿔 본다.
+   - 버퍼 조정은 그다음에 run_simulation으로 시험한다: 병목 앞/뒤 버퍼 증감 (병목 앞 버퍼는 병목 공정의 buffer, 병목 뒤 버퍼는 다음 공정의 buffer)
+3. 결과를 보고 채택/폐기를 판단해 다음 가설을 정한다. 채택된 안이 나오면 그 run_id로 get_bottleneck을 불러 새 병목을 보고, move_worker의 base_run_id에 그 run_id를 넣어 이어서 개선한다.
+4. run_simulation의 changes는 항상 '현재 상태(run 0)' 대비 전체 변경을 적는다. 좋은 안에 추가 변경을 얹을 땐 이전 변경을 포함해서 적는다. 이미 한 실험은 반복하지 않는다.
 5. 제약을 어긴 안은 고를 수 없다. 개선이 더 나오지 않거나 예산이 2회 이하로 남으면 finish를 호출한다.
 바꿀 수 있는 변수는 작업자 수와 버퍼뿐이다. 모든 답은 한국어로, 짧게."""
+
+READ_SYSTEM = """너는 생산 라인 개선 요청을 읽고, 요청한 사람이 지키라고 한 조건을 set_conditions로 등록한다.
+- 요청에 실제로 적힌 조건만 등록한다. 짐작으로 더하지 않는다.
+- 처리량(생산량) 개선, 납기 유지, 인원 증원 금지(총원 유지)는 시스템이 늘 검사하는 기본 사항이라 등록하지 않는다. '증원 금지'는 '이동 금지'가 아니다.
+- 목표를 말한 부분("처리량을 올려 달라" 등)은 조건이 아니다.
+- 한 요청에 조건이 여러 개면 모두 등록하되, 구절 하나는 가장 잘 맞는 종류 하나로만 등록한다.
+- 공정을 종류로 부르면 공정 목록에서 이름을 찾아 적는다."""
 
 
 def run_agent(session: ExperimentSession, goal: str, client, disruption: str | None = None,
@@ -30,9 +39,11 @@ def run_agent(session: ExperimentSession, goal: str, client, disruption: str | N
         out = _mock_agent(session, emit)
     else:
         out = _llm_agent(session, goal, client, disruption, emit, max_steps)
-    # 제약 필터: 고른 안이 위반이거나 없으면, 통과한 안 중 최고로 바꾼다.
+    # 제약 필터: 고른 안이 위반이거나 더 좋은 안이 있으면, 제약과 등록된 조건을 통과한 안 중 최고로 바꾼다.
+    # 코드로 검사하지 못하는 조건이 있으면 처리량만 보고 바꾸지 않고 에이전트의 선택을 따른다.
     chosen = session.runs.get(out.get("run_id", 0)) or session.runs[0]
-    if chosen.violations or chosen.kpi["throughput"] < session.best().kpi["throughput"]:
+    better = chosen.kpi["throughput"] < session.best().kpi["throughput"] and not session.conditions.other
+    if chosen.violations or better:
         if chosen.run_id != session.best_id:
             emit("system", f"제약 필터: 실험 #{chosen.run_id} 대신 제약을 통과한 최고안 #{session.best_id}을 최종안으로 바꿨습니다.")
         chosen = session.best()
@@ -40,15 +51,48 @@ def run_agent(session: ExperimentSession, goal: str, client, disruption: str | N
     return out
 
 
+def _read_conditions(session, goal, client, emit, tries: int = 3) -> int:
+    """요청에서 조건을 읽어 등록한다(실험 전 1회). 쓴 토큰 수를 돌려준다."""
+    stations = ", ".join(f"{s.name}({s.kind})" for s in session.line.stations)
+    msgs = [{"role": "system", "content": READ_SYSTEM},
+            {"role": "user", "content": f"공정 목록: {stations}\n요청: {goal}"}]
+    tokens = 0
+    for k in range(tries):
+        resp = client.chat.completions.create(
+            model=MODEL, temperature=0, messages=msgs, tools=[SET_CONDITIONS_SPEC], parallel_tool_calls=False,
+            tool_choice={"type": "function", "function": {"name": "set_conditions"}})
+        tokens += resp.usage.total_tokens if resp.usage else 0
+        m = resp.choices[0].message
+        if not m.tool_calls:
+            continue
+        tc = m.tool_calls[0]
+        try:
+            # 겹치는 조건은 다시 읽게 하고, 마지막까지 겹치면 가장 엄격하게 적용한다.
+            result = session.set_conditions(json.loads(tc.function.arguments)["conditions"], strict=k < tries - 1)
+        except (ValueError, TypeError, KeyError, AttributeError) as e:
+            result = {"error": f"형식 오류: {e}"}
+        if result.get("ok"):
+            if session.conditions:
+                emit("tool", "요청 조건 등록: " + " / ".join(session.conditions.describe()))
+            return tokens
+        msgs += [m.model_dump(exclude_none=True),
+                 {"role": "tool", "tool_call_id": tc.id, "content": to_json(result)}]
+    emit("system", "요청에서 조건을 읽지 못했습니다. 기본 제약만 검사하므로 결과가 요청과 맞는지 확인하세요.")
+    return tokens
+
+
 def _llm_agent(session, goal, client, disruption, emit, max_steps) -> dict:
+    tokens = _read_conditions(session, goal, client, emit)
     user = (f"{line_text(session.line, disruption)}\n\n현재 처리량(run 0): {session.ref_tp}개/h, "
             f"병목: {session.base_kpi['bottleneck']}\n요청: {goal}\n제약:\n- "
             + "\n- ".join(session.constraints.describe())
+            + ("\n요청에서 등록한 조건(어긴 실험은 폐기된다. 이 조건 안에서만 가설을 세운다):\n- "
+               + "\n- ".join(session.conditions.describe()) if session.conditions else "")
             + f"\n실험 예산: {session.budget}회")
     msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
-    tokens = 0
     report = ""
     finish_id = None
+    stalled = 0
     for _ in range(max_steps):
         resp = client.chat.completions.create(model=MODEL, temperature=0.2, messages=msgs,
                                               tools=TOOL_SPECS, parallel_tool_calls=False)
@@ -74,7 +118,11 @@ def _llm_agent(session, goal, client, disruption, emit, max_steps) -> dict:
                 result = {"ok": True}
             else:
                 result = session.call(name, args)
-                if name == "run_simulation" and "run_id" in result:
+                if name in ("run_simulation", "move_worker"):
+                    stalled = stalled + 1 if result.get("duplicate") or "error" in result else 0
+                if result.get("duplicate"):
+                    emit("tool", f"이미 한 실험 #{result['run_id']}: {result['changes']} (예산 미사용)")
+                elif name in ("run_simulation", "move_worker") and "run_id" in result:
                     emit("tool", f"실험 {result['run_id']}/{session.budget}: {args.get('hypothesis', '')} → "
                                  f"{result['changes']} = {result['throughput']}개/h ({result['delta_pct_vs_current']:+.1f}%) · {result['verdict']}")
                 else:
@@ -82,8 +130,15 @@ def _llm_agent(session, goal, client, disruption, emit, max_steps) -> dict:
             msgs.append({"role": "tool", "tool_call_id": tc.id, "content": to_json(result)})
         if finish_id is not None:
             break
+        if stalled >= MAX_STALLED:
+            emit("system", f"새 실험 없이 {stalled}회 연속 요청해 실험을 끝냅니다.")
+            break
     if finish_id is None:
-        finish_id = session.best_id
+        b = session.best()
+        finish_id = b.run_id
+        report = (f"{session.used}회 실험에서 제약을 통과한 안 중 '{describe_changes(b.changes)}'이 처리량 "
+                  f"{b.kpi['throughput']}개/h({b.delta_pct:+.1f}%)로 가장 좋았습니다." if b.run_id
+                  else f"{session.used}회 실험에서 제약 안에서 현재보다 나은 안을 찾지 못했습니다.")
     if report:
         emit("assistant", report)
     return {"run_id": finish_id, "report": report, "tokens": tokens}

@@ -16,6 +16,7 @@ cp .env.example .env        # OPENAI_API_KEY 입력 (없으면 오프라인 규�
 streamlit run app.py        # 실험 패널 + 비교 결과 화면
 python -m evaluation.run_eval --n 50          # 평가 시험지 (gpt-4o-mini)
 python -m evaluation.run_eval --n 50 --offline # LLM 없이 규칙 기반으로
+python -m evaluation.cond_eval --split holdout
 pytest -q
 ```
 
@@ -24,7 +25,7 @@ pytest -q
 | 폴더 | 내용 |
 |---|---|
 | `sim/` | SimPy 직렬 라인 모델(`model.py`), 시드 고정 라인 생성기(`generator.py`), 장애 주입 3종(`disruptions.py`) |
-| `agent/` | 도구 4종과 실험 세션(`tools.py`), 가설-검증 루프(`agent.py`), LLM 단독 기준선(`baseline.py`), 제약 필터(`constraints.py`) |
+| `agent/` | 도구 6종과 실험 세션(`tools.py`), 가설-검증 루프(`agent.py`), LLM 단독 기준선(`baseline.py`), 제약 필터(`constraints.py`) |
 | `evaluation/` | 3조건 비교(`compare.py`), 라인 N개 평가 시험지(`run_eval.py`) → `results/` |
 | `views/`, `ui/`, `app.py` | Streamlit 화면: 실험 패널(S2·S3), 비교 결과(S4) |
 
@@ -38,7 +39,7 @@ pytest -q
 인원 결원 · 처리 속도 저하 · 설비 정지. 장애는 말로만 전하지 않고 라인 상태에 실제로 반영한 뒤 "이대로 두면" 처리량을 먼저 측정합니다.
 
 ### 에이전트 도구
-`run_simulation(changes, hypothesis)` · `get_kpi(run_id)` · `get_bottleneck(run_id)` · `compare(run_a, run_b)` · `finish(run_id, report)`
+`set_conditions(conditions)` · `run_simulation(changes, hypothesis)` · `move_worker(from_station, to_station, base_run_id, hypothesis)` · `get_kpi(run_id)` · `get_bottleneck(run_id)` · `compare(run_a, run_b)` · `finish(run_id, report)`
 - 바꿀 수 있는 변수: 공정별 작업자 수, 앞 버퍼 크기
 - 실험 예산 기본 20회, 실험마다 채택/폐기/효과 미미 판정을 로그로 남김
 

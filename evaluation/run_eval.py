@@ -9,16 +9,18 @@ import argparse
 import json
 import random
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pandas as pd
 
-from agent import Constraints, get_client, mode_label
-from sim import generate_line
+from agent import Constraints, ExperimentSession, get_client, mode_label, run_agent
+from sim import apply_disruption, generate_line
 from .compare import run_scenario
 
 GOAL = "납기는 유지하고 인원 증원 없이 처리량을 올려줘"
 WORSE_PCT = -1.0   # 이보다 나쁘면 '악화'
+IMPROVED_PCT = 1.0  # 제약을 지키며 이보다 좋으면 '개선'
 
 
 def make_disruption(line, k: int) -> dict:
@@ -28,12 +30,23 @@ def make_disruption(line, k: int) -> dict:
     return {"kind": kind, "station": rng.choice(cands), "params": {}}
 
 
+def rule_search(line, dis: dict, budget: int) -> dict:
+    """비교 기준: LLM 없이 병목 기준 탐욕 탐색(오프라인 모드와 같은 코드)을 같은 문제에 돌린다."""
+    cur = apply_disruption(line, dis["kind"], dis["station"], **dis["params"])
+    return run_agent(ExperimentSession(cur, Constraints(), budget=budget), GOAL, None)
+
+
+def run_case(line, dis: dict, client, budget: int) -> tuple[dict, dict]:
+    return run_scenario(line, dis, GOAL, Constraints(), client, budget=budget), rule_search(line, dis, budget)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=50)
     ap.add_argument("--start", type=int, default=1)
     ap.add_argument("--budget", type=int, default=20)
     ap.add_argument("--offline", action="store_true", help="LLM 없이 규칙 기반으로 실행")
+    ap.add_argument("--workers", type=int, default=1, help="동시에 풀 문제 수(문제와 장애 배정은 그대로)")
     args = ap.parse_args()
 
     client = None if args.offline else get_client()
@@ -42,12 +55,14 @@ def main():
     out_dir = Path("results"); out_dir.mkdir(exist_ok=True)
     stamp = time.strftime("%Y%m%d_%H%M%S")
     recs = []
+    pool = ThreadPoolExecutor(max(1, args.workers))
+    jobs = []
     for k in range(args.n):
         line = generate_line(args.start + k)
-        dis = make_disruption(line, k)
-        cons = Constraints()
+        jobs.append((line, pool.submit(run_case, line, make_disruption(line, k), client, args.budget)))
+    for line, job in jobs:
         try:
-            r = run_scenario(line, dis, GOAL, cons, client, budget=args.budget)
+            r, rule = job.result()
         except Exception as e:  # 한 건 실패가 전체를 멈추지 않게
             print(f"[{line.line_id}] 실패: {e}")
             continue
@@ -59,11 +74,14 @@ def main():
             "agent_tp": r["agent"]["tp"], "agent_delta_pct": round(r["agent"]["delta_pct"], 2),
             "agent_violation": bool(r["agent"]["violations"]), "agent_runs": r["agent"]["runs_used"],
             "agent_tokens": r["agent"]["tokens"], "agent_sec": r["agent"]["seconds"],
+            "rule_tp": rule["final"].kpi["throughput"], "rule_delta_pct": round(rule["final"].delta_pct, 2),
+            "rule_violation": bool(rule["final"].violations), "rule_runs": rule["runs_used"],
         }
         recs.append(rec)
         print(f"[{rec['line_id']}] {rec['disruption']}: 방치 {rec['disrupted_tp']:.1f} | "
               f"LLM {rec['llm_delta_pct']:+.1f}%{' 위반' if rec['llm_violation'] else ''} | "
-              f"에이전트 {rec['agent_delta_pct']:+.1f}% ({rec['agent_runs']}회)")
+              f"에이전트 {rec['agent_delta_pct']:+.1f}% ({rec['agent_runs']}회) | "
+              f"규칙 {rec['rule_delta_pct']:+.1f}% ({rec['rule_runs']}회)")
 
     df = pd.DataFrame(recs)
     csv = out_dir / f"eval_{mode}_{stamp}.csv"
@@ -79,6 +97,7 @@ def summarize(df: pd.DataFrame, mode: str) -> dict:
     if not n:
         return {"mode": mode, "n": 0}
     llm_bad = (df.llm_delta_pct < WORSE_PCT)
+    improved = lambda p: int(((df[f"{p}_delta_pct"] > IMPROVED_PCT) & ~df[f"{p}_violation"]).sum())
     return {
         "mode": mode, "n_cases": n,
         "llm_only": {
@@ -86,6 +105,7 @@ def summarize(df: pd.DataFrame, mode: str) -> dict:
             "violation_rate": round(df.llm_violation.mean() * 100, 1),
             "worse_or_violation_rate": round((llm_bad | df.llm_violation).mean() * 100, 1),
             "mean_delta_pct": round(df.llm_delta_pct.mean(), 2),
+            "improved_cases": improved("llm"),
         },
         "agent": {
             "worse_rate": round((df.agent_delta_pct < WORSE_PCT).mean() * 100, 1),
@@ -93,8 +113,16 @@ def summarize(df: pd.DataFrame, mode: str) -> dict:
             "mean_delta_pct": round(df.agent_delta_pct.mean(), 2),
             "mean_runs": round(df.agent_runs.mean(), 1),
             "mean_tokens": round(df.agent_tokens.mean(), 0),
+            "improved_cases": improved("agent"),
         },
-        "note": f"악화 = 장애 방치 대비 처리량 {WORSE_PCT}% 미만. 합성 데이터·가정 장애 시나리오 기준.",
+        "rule_based": {
+            "worse_rate": round((df.rule_delta_pct < WORSE_PCT).mean() * 100, 1),
+            "violation_rate": round(df.rule_violation.mean() * 100, 1),
+            "mean_delta_pct": round(df.rule_delta_pct.mean(), 2),
+            "mean_runs": round(df.rule_runs.mean(), 1),
+            "improved_cases": improved("rule"),
+        },
+        "note": f"악화 = 장애 방치 대비 처리량 {WORSE_PCT}% 미만. 개선(improved_cases) = 제약을 지키며 {IMPROVED_PCT}% 초과. 합성 데이터·가정 장애 시나리오 기준.",
     }
 
 

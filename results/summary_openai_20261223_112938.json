@@ -1,0 +1,18 @@
+{
+  "mode": "openai",
+  "n_cases": 50,
+  "llm_only": {
+    "worse_rate": 8.0,
+    "violation_rate": 74.0,
+    "worse_or_violation_rate": 74.0,
+    "mean_delta_pct": 0.63
+  },
+  "agent": {
+    "worse_rate": 0.0,
+    "violation_rate": 0.0,
+    "mean_delta_pct": 0.56,
+    "mean_runs": 17.7,
+    "mean_tokens": 58790.0
+  },
+  "note": "악화 = 장애 방치 대비 처리량 -1.0% 미만. 합성 데이터·가정 장애 시나리오 기준."
+}
