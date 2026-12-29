@@ -1,0 +1,30 @@
+{
+  "mode": "openai",
+  "n_cases": 50,
+  "llm_only": {
+    "worse_rate": 8.0,
+    "violation_rate": 74.0,
+    "worse_or_violation_rate": 74.0,
+    "mean_delta_pct": 0.49,
+    "improved_cases": 0
+  },
+  "agent": {
+    "worse_rate": 0.0,
+    "violation_rate": 0.0,
+    "mean_delta_pct": 13.33,
+    "mean_runs": 15.6,
+    "mean_tokens": 56685.0,
+    "improved_cases": 33,
+    "own_mean_delta_pct": 12.8,
+    "own_improved_cases": 31,
+    "own_mean_runs": 13.0
+  },
+  "rule_based": {
+    "worse_rate": 0.0,
+    "violation_rate": 0.0,
+    "mean_delta_pct": 13.29,
+    "mean_runs": 4.8,
+    "improved_cases": 29
+  },
+  "note": "악화 = 장애 방치 대비 처리량 -1.0% 미만. 개선(improved_cases) = 제약을 지키며 1.0% 초과. 합성 데이터·가정 장애 시나리오 기준."
+}
