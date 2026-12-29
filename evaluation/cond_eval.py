@@ -68,6 +68,7 @@ def solve(p: dict, client, budget: int) -> dict:
     s, events = new_session(), []
     out = run_agent(s, p["goal"], client, p["disruption_text"], on_event=lambda k, t: events.append([k, t]))
     res["agent"] = {**grade(p, out["final"]), "runs": out["runs_used"], "tokens": out["tokens"],
+                    "own_delta_pct": round(out["own_delta_pct"], 2), "own_runs": out["own_runs"],
                     "registered": s.conditions.describe(), "other": list(s.conditions.other),
                     "registered_ok": same_meaning(s.conditions, gold_conditions(p["gold"])),
                     "report": out["report"], "log": s.log_rows(), "events": events}
@@ -91,6 +92,9 @@ def summarize(recs: list[dict], split: str) -> dict:
             "mean_delta_pct_violation_as_zero": round(d.delta_pct.where(ok, 0).mean(), 2),
             "mean_runs": round(d.runs.mean(), 1), "mean_tokens": round(d.tokens.mean()), "total_tokens": int(d.tokens.sum()),
         }
+    own = pd.Series([r["agent"]["own_delta_pct"] for r in recs])
+    out["agent"]["own_mean_delta_pct"] = round(own.mean(), 2)   # 남은 계획을 코드가 채우기 전
+    out["agent"]["own_improved_cases"] = int((own > IMPROVED_PCT).sum())
     out["agent"]["registered_match_cases"] = sum(r["agent"]["registered_ok"] for r in recs)
     out["agent"]["registered_other_cases"] = sum(bool(r["agent"]["other"]) for r in recs)
     out["rule_cond_broken_cases"] = sum(not r["rule"]["cond_ok"] for r in recs)

@@ -6,6 +6,7 @@ ExperimentSession 하나가 '현재 라인(장애 반영 상태) + 제약 + 실�
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 
 from sim.model import Line, simulate
@@ -13,6 +14,7 @@ from .conditions import RequestConditions
 from .constraints import Constraints, apply_changes, check, describe_changes
 
 NOISE_PCT = 1.0  # 이 이하 변화는 '효과 미미'
+TIE_PCT = 0.1    # 최종안을 고를 때 처리량이 이만큼 이내로 같으면 덜 바꾸는 안을 고른다
 
 
 def merge_changes(changes: list[dict]) -> list[dict]:
@@ -57,6 +59,43 @@ class Run:
         }
 
 
+def explain(session: "ExperimentSession", run: Run) -> str:
+    """화면에 보여 줄 판정 이유. 에이전트에게 돌려주는 도구 결과에는 넣지 않는다."""
+    if run.violations:
+        out = []
+        for v in run.violations:
+            m = re.match(r"(\S+) (workers|buffer)=(-?\d+): 허용 범위 (\d+)~(\d+) 밖", v)
+            if m:   # 범위 밖 값은 한계값으로 바꿔 돌렸으므로 그 처리량은 실제로 얻을 수 있는 값이 아니다
+                what, unit = ("작업자", "명") if m[2] == "workers" else ("앞 버퍼", "칸")
+                out.append(f"{m[1]} {what}가 {m[3]}{unit}이 되어 실행할 수 없는 안(공정마다 {m[4]}~{m[5]}{unit}), 처리량은 참고값")
+            elif v.startswith("버퍼 한도 초과"):
+                out.append(v.replace("칸)", f"칸, 한도 +{session.constraints.max_extra_buffer}칸)"))
+            elif v.startswith("인원 증원") and sum(c.get("delta") or 0 for c in run.changes if c.get("param") == "workers") <= 0 \
+                    and any("workers=" in p for p in run.violations):
+                continue   # 0명을 1명으로 되돌려 계산하느라 생긴 증원이라 이유로 보여 주지 않는다
+            else:
+                out.append(v)
+        return "; ".join(out)
+    if run.run_id == 0:
+        return "기준"
+    # 판정할 때의 최고안 = 이 실험 직전에 마지막으로 채택된 안
+    prev = session.runs[max((r.run_id for r in session.runs.values()
+                             if r.run_id < run.run_id and r.verdict == "채택"), default=0)]
+    diff = (run.kpi["throughput"] / prev.kpi["throughput"] - 1) * 100 if prev.kpi["throughput"] else 0.0
+    name = f"채택안 #{prev.run_id}" if prev.run_id else "현재 상태"
+    if run.verdict == "채택":
+        return f"제약 통과, {name}보다 {diff:+.1f}%"
+    if run.verdict == "효과 미미" and abs(diff) <= TIE_PCT:
+        return f"제약은 통과, {name}과 처리량이 같아 더 바꿀 이유가 없음"
+    if run.verdict == "효과 미미":
+        return f"제약은 통과, {name}보다 {diff:+.1f}% ({NOISE_PCT:g}% 넘게 높아야 채택)"
+    return f"{name}보다 {diff:+.1f}%"
+
+
+def verdict_text(session: "ExperimentSession", run: Run) -> str:
+    return run.verdict if run.verdict == "채택" else f"{run.verdict.split('(')[0]}({explain(session, run)})"
+
+
 @dataclass
 class ExperimentSession:
     line: Line                     # 실험 출발점(장애 반영된 현재 라인)
@@ -85,6 +124,18 @@ class ExperimentSession:
 
     def best(self) -> Run:
         return self.runs[self.best_id]
+
+    def final_best(self) -> Run:
+        """최종안: 채택된 안이 있으면, 제약과 조건을 통과한 모든 실험 중 처리량이 가장 높은 안(TIE_PCT 이내로 같으면 덜 바꾸는 안).
+        1% 기준은 탐색 중 새 출발점을 정할 때만 쓴다. 채택이 하나도 없으면 현재 상태(1% 이내 차이는 개선으로 보지 않는다)."""
+        if not self.best_id:
+            return self.runs[0]
+        ok = [r for r in self.runs.values() if not r.violations]
+        top = max(r.kpi["throughput"] for r in ok)
+        size = lambda r: sum(abs(b.workers - a.workers) + abs(b.buffer - a.buffer)
+                             for a, b in zip(self.line.stations, r.line.stations))
+        return min((r for r in ok if r.kpi["throughput"] >= top * (1 - TIE_PCT / 100)),
+                   key=lambda r: (size(r), -r.kpi["throughput"]))
 
     def evaluate(self, changes: list[dict], hypothesis: str = "", count: bool = True) -> Run:
         new, problems = apply_changes(self.line, changes)

@@ -74,6 +74,7 @@ def main():
             "agent_tp": r["agent"]["tp"], "agent_delta_pct": round(r["agent"]["delta_pct"], 2),
             "agent_violation": bool(r["agent"]["violations"]), "agent_runs": r["agent"]["runs_used"],
             "agent_tokens": r["agent"]["tokens"], "agent_sec": r["agent"]["seconds"],
+            "agent_own_delta_pct": round(r["agent"]["own_delta_pct"], 2), "agent_own_runs": r["agent"]["own_runs"],
             "rule_tp": rule["final"].kpi["throughput"], "rule_delta_pct": round(rule["final"].delta_pct, 2),
             "rule_violation": bool(rule["final"].violations), "rule_runs": rule["runs_used"],
         }
@@ -114,6 +115,9 @@ def summarize(df: pd.DataFrame, mode: str) -> dict:
             "mean_runs": round(df.agent_runs.mean(), 1),
             "mean_tokens": round(df.agent_tokens.mean(), 0),
             "improved_cases": improved("agent"),
+            "own_mean_delta_pct": round(df.agent_own_delta_pct.mean(), 2),   # 남은 계획을 코드가 채우기 전
+            "own_improved_cases": int((df.agent_own_delta_pct > IMPROVED_PCT).sum()),
+            "own_mean_runs": round(df.agent_own_runs.mean(), 1),
         },
         "rule_based": {
             "worse_rate": round((df.rule_delta_pct < WORSE_PCT).mean() * 100, 1),

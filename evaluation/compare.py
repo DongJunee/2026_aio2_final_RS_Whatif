@@ -7,7 +7,7 @@ from sim import Line, apply_disruption, describe, simulate
 
 
 def run_scenario(line: Line, disruption: dict | None, goal: str, cons: Constraints, client,
-                 budget: int = 20, seed: int = 0, on_event=None) -> dict:
+                 budget: int = 20, seed: int = 0, on_event=None, brief: bool = False) -> dict:
     normal = simulate(line, seed=seed)
     if disruption:
         cur = apply_disruption(line, disruption["kind"], disruption["station"], **disruption.get("params", {}))
@@ -21,7 +21,7 @@ def run_scenario(line: Line, disruption: dict | None, goal: str, cons: Constrain
     a_run = session.evaluate(base.get("changes", []), "LLM 단독 제안", count=False)
 
     # 조건 C+D: 에이전트
-    ag = run_agent(session, goal, client, d_text, on_event=on_event)
+    ag = run_agent(session, goal, client, d_text, on_event=on_event, brief=brief)
     final = ag["final"]
 
     ref = session.ref_tp
@@ -44,7 +44,7 @@ def run_scenario(line: Line, disruption: dict | None, goal: str, cons: Constrain
         "llm_only": {"tp": a_run.kpi["throughput"], "delta_pct": a_run.delta_pct, "violations": a_run.violations,
                      "changes": base.get("changes", []), "reasoning": base.get("reasoning", "")},
         "agent": {"run_id": final.run_id, "tp": final.kpi["throughput"], "delta_pct": final.delta_pct, "violations": final.violations,
-                  "changes": final.changes, "runs_used": session.used, "report": ag.get("report", ""),
-                  "tokens": ag.get("tokens", 0), "seconds": ag.get("seconds")},
+                  "changes": final.changes, "runs_used": session.used, "report": ag.get("report", ""), "closing": ag.get("closing", ""),
+                  "tokens": ag.get("tokens", 0), "own_delta_pct": ag["own_delta_pct"], "own_runs": ag["own_runs"], "seconds": ag.get("seconds")},
         "session": session,
     }

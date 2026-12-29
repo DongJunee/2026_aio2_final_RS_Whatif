@@ -146,6 +146,29 @@ def test_unverifiable_condition_keeps_agents_choice():
     assert out["run_id"] == 1   # 조건이 없으면 기존처럼 최고안
 
 
+def test_change_request_is_not_registered_as_fixed():
+    c = lambda kind: FakeClient(("set_conditions", {"conditions": [{**FIX("P3"), "quote": "용접을 3명으로 올려줘"}]}),
+                                ("judge", {"kind": kind}), ("finish", {"run_id": 0, "report": "r"}))
+    s = ExperimentSession(LINE, Constraints())
+    run_agent(s, "용접을 3명으로 올려줘", c("change"))
+    assert not s.conditions
+    run_agent(s, "용접은 그대로", c("limit"))
+    assert s.conditions.fixed_worker_stations == {"P3"}
+
+
+def test_final_plan_is_the_highest_passing_run():
+    # +2칸이 채택되고 +4칸은 1% 미만 차이라 '효과 미미', +6칸은 한도 초과
+    s = ExperimentSession(LINE, Constraints())
+    sims = [("run_simulation", {"hypothesis": "", "changes": [B("P3", n)]}) for n in (2, 4, 6)]
+    out = run_agent(s, "g", FakeClient(("set_conditions", NONE), *sims, ("finish", {"run_id": 1, "report": "r"})))
+    assert s.runs[2].verdict == "효과 미미" and out["run_id"] == 2 and "#2" in out["report"]
+    # 채택이 하나도 없으면 1% 이내 차이로 현재 상태를 바꾸지 않는다
+    s = ExperimentSession(LINE, Constraints())
+    out = run_agent(s, "g", FakeClient(("set_conditions", NONE), ("run_simulation", {"hypothesis": "", "changes": [B("P3", 1)]}),
+                                       ("finish", {"run_id": 0, "report": "r"})), rest_of_plan=False)
+    assert out["run_id"] == 0
+
+
 def test_no_condition_request_gets_same_conversation_as_before():
     c = FakeClient(("set_conditions", NONE), ("finish", {"run_id": 0, "report": "r"}))
     run_agent(ExperimentSession(LINE, Constraints()), "처리량 올려줘", c)
@@ -158,7 +181,7 @@ def test_no_condition_request_gets_same_conversation_as_before():
 def test_repeated_duplicates_stop_the_loop():
     c = FakeClient(("set_conditions", NONE), ("run_simulation", {"hypothesis": "", "changes": [B("P2", 1)]}))
     s = ExperimentSession(LINE, Constraints())
-    out = run_agent(s, "g", c)
+    out = run_agent(s, "g", c, rest_of_plan=False)
     assert s.used == 1 and len(c.seen) == 1 + 1 + 3 and out["report"]
 
 
